@@ -8,7 +8,16 @@ cd ~/src/myproject
 fsfw --agentic            # drops you into $SHELL inside the sandbox
 fsfw --agentic -- claude  # or run a command directly
 fsfw --rw ~/somewhere ... # extend the allowlist
+fsfw --bind ~/.ssh=/some/fake/ssh ...   # mount SRC over DEST, writable
 ```
+
+`--bind DEST=SRC` (repeatable) mounts SRC at DEST inside the sandbox. If DEST
+exists on the host, its content is simply hidden under the mount (same
+mechanism as the profile's own binds — no overlayfs needed). If DEST is
+missing, fsfw creates it on the host before sealing the filesystem (dir or
+empty file to match SRC), which persists after exit; if the host location
+isn't writable by you (e.g. `/opt/x`), fsfw errors — create the mountpoint
+once as root, or wait for the overlay-based variant (future work).
 
 ## How it works
 

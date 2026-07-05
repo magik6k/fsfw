@@ -46,19 +46,22 @@ profiles:
               [default]
 
 options:
-  --rw PATH   allow writes to an additional path (repeatable)
+  --rw PATH        allow writes to an additional path (repeatable)
+  --bind DEST=SRC  mount SRC over DEST inside the sandbox, writable
+                   (repeatable; DEST is created on the host if missing,
+                   existing host content at DEST is hidden underneath)
 `)
 }
 
 func main() {
-	profile, extraRW, argv, err := parseArgs(os.Args[1:])
+	profile, extraRW, binds, argv, err := parseArgs(os.Args[1:])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "fsfw:", err)
 		usage()
 		os.Exit(2)
 	}
 	if os.Getenv(stage2Env) == "1" {
-		if err := stage2(profile, extraRW, argv); err != nil {
+		if err := stage2(profile, extraRW, binds, argv); err != nil {
 			fmt.Fprintln(os.Stderr, "fsfw:", err)
 			os.Exit(1)
 		}
@@ -67,33 +70,53 @@ func main() {
 	os.Exit(stage1())
 }
 
-func parseArgs(args []string) (profile string, extraRW, argv []string, err error) {
+func parseArgs(args []string) (profile string, extraRW, binds, argv []string, err error) {
 	profile = "agentic"
+	addBind := func(v string) error {
+		d, s, ok := strings.Cut(v, "=")
+		if !ok || d == "" || s == "" {
+			return fmt.Errorf("--bind wants DEST=SRC, got %q", v)
+		}
+		binds = append(binds, v)
+		return nil
+	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
 		case a == "--":
-			return profile, extraRW, args[i+1:], nil
+			return profile, extraRW, binds, args[i+1:], nil
 		case a == "--agentic":
 			profile = "agentic"
 		case a == "--rw":
 			if i+1 >= len(args) {
-				return "", nil, nil, errors.New("--rw needs a path argument")
+				return "", nil, nil, nil, errors.New("--rw needs a path argument")
 			}
 			i++
 			extraRW = append(extraRW, args[i])
 		case strings.HasPrefix(a, "--rw="):
 			extraRW = append(extraRW, strings.TrimPrefix(a, "--rw="))
+		case a == "--bind":
+			if i+1 >= len(args) {
+				return "", nil, nil, nil, errors.New("--bind needs a DEST=SRC argument")
+			}
+			i++
+			if err := addBind(args[i]); err != nil {
+				return "", nil, nil, nil, err
+			}
+		case strings.HasPrefix(a, "--bind="):
+			if err := addBind(strings.TrimPrefix(a, "--bind=")); err != nil {
+				return "", nil, nil, nil, err
+			}
 		case a == "-h" || a == "--help":
 			usage()
 			os.Exit(0)
 		case strings.HasPrefix(a, "-"):
-			return "", nil, nil, fmt.Errorf("unknown profile or flag %q", a)
+			return "", nil, nil, nil, fmt.Errorf("unknown profile or flag %q", a)
 		default:
-			return profile, extraRW, args[i:], nil
+			return profile, extraRW, binds, args[i:], nil
 		}
 	}
-	return profile, extraRW, nil, nil
+	return profile, extraRW, binds, nil, nil
 }
 
 // stage1 re-executes fsfw inside a new user+mount namespace and waits for it.
@@ -139,7 +162,7 @@ func stage1() int {
 }
 
 // stage2 runs inside the namespace: does the mount surgery and execs the command.
-func stage2(profile string, extraRW, argv []string) error {
+func stage2(profile string, extraRW, binds, argv []string) error {
 	cwd, err := os.Getwd()
 	if err != nil {
 		return err
@@ -150,20 +173,33 @@ func stage2(profile string, extraRW, argv []string) error {
 		return fmt.Errorf("making mount tree private: %w", err)
 	}
 
-	paths := preparePaths(profileRW(cwd, extraRW))
+	specs := profileRW(cwd, extraRW)
+	for _, b := range binds {
+		d, s, _ := strings.Cut(b, "=") // validated in parseArgs
+		ad, err1 := filepath.Abs(d)
+		as, err2 := filepath.Abs(s)
+		if err1 != nil || err2 != nil {
+			return fmt.Errorf("resolving --bind %s: %v", b, errors.Join(err1, err2))
+		}
+		specs = append(specs, pathSpec{dest: ad, src: as})
+	}
+	mounts, err := preparePaths(specs)
+	if err != nil {
+		return err
+	}
 
-	// Detach recursive rw clones of the allowlist before the read-only sweep.
+	// Detach recursive rw clones of the sources before the read-only sweep.
 	type rwClone struct {
-		path string
+		dest string
 		fd   int
 	}
 	var clones []rwClone
-	for _, p := range paths {
-		fd, err := unix.OpenTree(unix.AT_FDCWD, p, unix.OPEN_TREE_CLONE|unix.AT_RECURSIVE|unix.OPEN_TREE_CLOEXEC)
+	for _, m := range mounts {
+		fd, err := unix.OpenTree(unix.AT_FDCWD, m.src, unix.OPEN_TREE_CLONE|unix.AT_RECURSIVE|unix.OPEN_TREE_CLOEXEC)
 		if err != nil {
-			return fmt.Errorf("cloning mount of %s: %w", p, err)
+			return fmt.Errorf("cloning mount of %s: %w", m.src, err)
 		}
-		clones = append(clones, rwClone{p, fd})
+		clones = append(clones, rwClone{m.dest, fd})
 	}
 
 	if err := makeAllReadonly(); err != nil {
@@ -180,8 +216,8 @@ func stage2(profile string, extraRW, argv []string) error {
 	}
 
 	for _, c := range clones {
-		if err := unix.MoveMount(c.fd, "", unix.AT_FDCWD, c.path, unix.MOVE_MOUNT_F_EMPTY_PATH); err != nil {
-			return fmt.Errorf("re-attaching writable %s: %w", c.path, err)
+		if err := unix.MoveMount(c.fd, "", unix.AT_FDCWD, c.dest, unix.MOVE_MOUNT_F_EMPTY_PATH); err != nil {
+			return fmt.Errorf("re-attaching writable %s: %w", c.dest, err)
 		}
 		unix.Close(c.fd)
 	}
@@ -218,14 +254,28 @@ func stage2(profile string, extraRW, argv []string) error {
 		return fmt.Errorf("dropping ambient capabilities: %w", err)
 	}
 
-	fmt.Fprintf(os.Stderr, "fsfw: filesystem read-only except: %s\n", strings.Join(paths, " "))
+	var shown []string
+	for _, m := range mounts {
+		if m.src == m.dest {
+			shown = append(shown, m.dest)
+		} else {
+			shown = append(shown, m.dest+"<="+m.src)
+		}
+	}
+	fmt.Fprintf(os.Stderr, "fsfw: filesystem read-only except: %s\n", strings.Join(shown, " "))
 	return unix.Exec(exe, argv, env)
 }
 
 type pathSpec struct {
-	path     string
-	ensure   bool // create as directory if missing (fs is still rw in stage2)
-	optional bool // silently skip if missing
+	dest     string
+	src      string // "" = same as dest (a plain rw self-bind)
+	ensure   bool   // create as directory if missing (fs is still rw in stage2)
+	optional bool   // silently skip if missing
+}
+
+// mountPair is a resolved, ready-to-mount (source, destination) pair.
+type mountPair struct {
+	src, dest string
 }
 
 // profileRW returns the writable-path allowlist for the (only) profile.
@@ -241,16 +291,16 @@ func profileRW(cwd string, extra []string) []pathSpec {
 		return filepath.Join(home, fallback)
 	}
 	specs := []pathSpec{
-		{path: cwd},
-		{path: xdg("XDG_CONFIG_HOME", ".config"), ensure: true},
-		{path: xdg("XDG_CACHE_HOME", ".cache"), ensure: true},
-		{path: "/tmp"},
-		{path: "/dev/shm"},
+		{dest: cwd},
+		{dest: xdg("XDG_CONFIG_HOME", ".config"), ensure: true},
+		{dest: xdg("XDG_CACHE_HOME", ".cache"), ensure: true},
+		{dest: "/tmp"},
+		{dest: "/dev/shm"},
 	}
 	if home != "" {
 		specs = append(specs,
-			pathSpec{path: filepath.Join(home, ".local"), ensure: true}, // XDG data/state homes
-			pathSpec{path: filepath.Join(home, ".claude"), ensure: true},
+			pathSpec{dest: filepath.Join(home, ".local"), ensure: true}, // XDG data/state homes
+			pathSpec{dest: filepath.Join(home, ".claude"), ensure: true},
 		)
 		// Shell histories live directly in $HOME, which stays read-only, so
 		// bind each one individually. Files are bound in place; only ones
@@ -260,49 +310,104 @@ func profileRW(cwd string, extra []string) []pathSpec {
 			".histfile", ".zsh_history", ".zhistory",
 			".bash_history", ".sh_history", ".history", ".histdb",
 		} {
-			specs = append(specs, pathSpec{path: filepath.Join(home, h), optional: true})
+			specs = append(specs, pathSpec{dest: filepath.Join(home, h), optional: true})
 		}
 	}
 	if hf := os.Getenv("HISTFILE"); hf != "" {
-		specs = append(specs, pathSpec{path: hf, optional: true})
+		specs = append(specs, pathSpec{dest: hf, optional: true})
 	}
 	for _, p := range extra {
 		if abs, err := filepath.Abs(p); err == nil {
-			specs = append(specs, pathSpec{path: abs})
+			specs = append(specs, pathSpec{dest: abs})
 		}
 	}
 	return specs
 }
 
-// preparePaths creates missing dirs where asked (the fs is still writable at
-// this point), resolves symlinks, drops missing paths and duplicates, and
-// orders parents before children so stacked attachments resolve correctly.
-func preparePaths(specs []pathSpec) []string {
-	seen := make(map[string]bool)
-	var out []string
+// preparePaths creates missing mountpoints where allowed (the fs is still
+// writable at this point), resolves symlinks, drops missing paths and
+// duplicates, and orders parents before children so stacked attachments
+// resolve correctly. Explicit --bind specs fail hard and win over profile
+// entries targeting the same destination.
+func preparePaths(specs []pathSpec) ([]mountPair, error) {
+	byDest := make(map[string]int)
+	var out []mountPair
 	for _, s := range specs {
-		if s.path == "" {
+		if s.dest == "" {
 			continue
 		}
-		if s.ensure {
-			_ = os.MkdirAll(s.path, 0o755)
+		explicit := s.src != ""
+		src := s.src
+		if src == "" {
+			src = s.dest
 		}
-		r, err := filepath.EvalSymlinks(s.path)
+		if s.ensure {
+			_ = os.MkdirAll(src, 0o755)
+		}
+		rsrc, err := filepath.EvalSymlinks(src)
 		if err != nil {
+			if explicit {
+				return nil, fmt.Errorf("--bind source %s: %w", src, err)
+			}
 			if !s.optional {
-				fmt.Fprintf(os.Stderr, "fsfw: skipping writable path %s: %v\n", s.path, err)
+				fmt.Fprintf(os.Stderr, "fsfw: skipping writable path %s: %v\n", src, err)
 			}
 			continue
 		}
-		if !seen[r] {
-			seen[r] = true
-			out = append(out, r)
+		dest := s.dest
+		if explicit {
+			// The mountpoint must exist; materialize it on the host
+			// (persists after exit — the cost of binding onto a fresh path).
+			if err := ensureMountpoint(dest, rsrc); err != nil {
+				return nil, fmt.Errorf("--bind target %s: %w (create it once on the host?)", dest, err)
+			}
 		}
+		rdest, err := filepath.EvalSymlinks(dest)
+		if err != nil {
+			if explicit {
+				return nil, fmt.Errorf("--bind target %s: %w", dest, err)
+			}
+			if !s.optional {
+				fmt.Fprintf(os.Stderr, "fsfw: skipping writable path %s: %v\n", dest, err)
+			}
+			continue
+		}
+		if i, dup := byDest[rdest]; dup {
+			if explicit {
+				out[i] = mountPair{rsrc, rdest}
+			}
+			continue
+		}
+		byDest[rdest] = len(out)
+		out = append(out, mountPair{rsrc, rdest})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return strings.Count(out[i], "/") < strings.Count(out[j], "/")
+	sort.SliceStable(out, func(i, j int) bool {
+		return strings.Count(out[i].dest, "/") < strings.Count(out[j].dest, "/")
 	})
-	return out
+	return out, nil
+}
+
+// ensureMountpoint creates dest so src can be mounted onto it: a directory
+// for directory sources, an empty file for file sources. No-op if dest exists.
+func ensureMountpoint(dest, src string) error {
+	if _, err := os.Lstat(dest); err == nil {
+		return nil
+	}
+	fi, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	if fi.IsDir() {
+		return os.MkdirAll(dest, 0o755)
+	}
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	return f.Close()
 }
 
 // makeAllReadonly sets the per-mount read-only flag on every mount in the
