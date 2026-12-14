@@ -159,6 +159,15 @@ want "tool state file can be replaced by rename" "rename-ok" "$out"
 want "history file and its lock file work" "lock-ok" "$out"
 is "built-in rules don't ask" 0 "$(nasked)"
 
+echo '[user]' >$H/.gitconfig
+echo x-cookie >$H/.Xauthority
+reset
+out=$(box deny -- sh -c 'cat ~/.gitconfig ~/.Xauthority')
+want "git config and the X cookie are readable" "x-cookie" "$out"
+is "...without asking" 0 "$(nasked)"
+out=$(box deny -- sh -c '(echo x >> ~/.gitconfig) 2>&1')
+want "...but changing them asks" "wants to WRITE ~/.gitconfig" "$(asked)"
+
 # A file name that tries to take over the terminal showing the question.
 export EVIL="$H/evil$(printf '\033[2Jname')"
 echo e >"$EVIL"

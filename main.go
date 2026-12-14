@@ -51,7 +51,8 @@ profiles:
   --agentic   [default] Only system directories (/usr, /etc, ...) are visible,
               read-only. Writable: cwd, $XDG_CONFIG_HOME, $XDG_CACHE_HOME,
               ~/.local, ~/.claude, shell history. Readable: shell startup
-              files and the directories on $PATH. Anything else (the rest of
+              files, ~/.gitconfig, ~/.gitignore, ~/.Xauthority and the
+              directories on $PATH. Anything else (the rest of
               $HOME, /data, /mnt, ...) is hidden; when the command reaches for
               it you are asked: once / for a day / always / no. Private /tmp,
               /run and process list. ssh private keys never enter the sandbox;
@@ -335,6 +336,12 @@ func buildPlan(cfg *config) (*plan, []rule, error) {
 			for _, rc := range []string{".zshenv", ".zprofile", ".zshrc", ".zlogin", ".zlogout",
 				".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".profile", ".inputrc"} {
 				b.allow(inHome(rc), lvlRead)
+			}
+			// What nearly every session would otherwise ask for first:
+			// git's global configuration, and the cookie that lets
+			// programs use the X display.
+			for _, f := range []string{".gitconfig", ".gitignore", ".Xauthority"} {
+				b.allow(inHome(f), lvlRead)
 			}
 		}
 		// So do the programs on $PATH: those directories are already what

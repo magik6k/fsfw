@@ -21,7 +21,7 @@ lives exactly as long as the command it runs.
 |---|---|
 | Read-only | system directories: `/usr`, `/etc`, `/opt`, `/var`, `/bin`, `/lib`, … |
 | Writable | the current directory, `$XDG_CONFIG_HOME`, `$XDG_CACHE_HOME`, `~/.local`, `~/.claude` and `~/.claude.json`, shell history files |
-| Readable | shell startup files (`~/.zshrc`, `~/.bashrc`, …) and the directories on `$PATH` |
+| Readable | shell startup files (`~/.zshrc`, `~/.bashrc`, …), `~/.gitconfig`, `~/.gitignore`, `~/.Xauthority`, and the directories on `$PATH` |
 | Private | `/tmp`, `/run` (with a fresh `$XDG_RUNTIME_DIR`), `/dev/shm`, the process list |
 | Hidden until approved | everything else: the rest of `$HOME`, `/data`, `/mnt`, `/srv`, other users, … |
 | ssh | private keys never enter the sandbox; each use is approved per host (below) |
@@ -177,8 +177,12 @@ the sandbox, and refuses to run anywhere else.
 
 - **Files not owned by exactly your uid:gid appear as `nobody`.** A rootless
   namespace can map only your own ids. Display only; access is unchanged.
-- **The network is shared.** That includes abstract unix sockets (an X server
-  that trusts local users is reachable) and anything listening on localhost.
+- **The network is shared.** That includes abstract unix sockets and anything
+  listening on localhost.
+- **The X display is open to the sandbox.** `~/.Xauthority` is readable by
+  default so that graphical programs and clipboard tools work. X11 does not
+  separate its clients: a program that can use the display can also read what
+  you type in other windows and type into them.
 - **Whatever you allow can be used against you.** A writable `~/.config` means
   the command can change the configuration of tools you run outside. A socket
   you pass in is as powerful as the service behind it.
