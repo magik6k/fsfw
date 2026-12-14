@@ -429,7 +429,7 @@ cat "$1" >/dev/null
 sleep 3
 printf '\033[?1049l'
 END
-for n in 1 2 3 4; do echo over-$n >$H/over$n.txt; done
+for n in 1 2 3 4 5; do echo over-$n >$H/over$n.txt; done
 
 $TM new-session -d -x 78 -y 22 -s a
 keys a 'fsfw -- sh' Enter
@@ -457,6 +457,32 @@ keys a 'sh fill.sh; sh quiet.sh ~/over4.txt' Enter
 around a
 want "after the window changed size: still over the output" "line 30 bold" "$B"
 same "...and put back exactly" "$A" "$C"
+sleep 2.5
+
+# The frame's colour says who has the keyboard. (Last test in this pane: the
+# stray key stays behind in it.)
+bg() { printf '\033[4%dm' $1; } # 1 red, 2 green, 3 yellow
+keys a 'sh quiet.sh ~/over5.txt' Enter
+sleep 3.2
+E=$(cap a -e)
+want "a waiting question has a yellow frame" "$(bg 3)" "$E"
+wantnot "...and nothing red about it" "$(bg 1)" "$E"
+keys a x
+red=no
+for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+	case "$(cap a -e)" in *"$(bg 1)"*) red=yes ;; esac
+	sleep 0.07
+done
+is "typing something else makes the hint blink red" yes $red
+sleep 1.5
+wantnot "...for a moment" "$(bg 1)" "$(cap a -e)"
+keys a 'C-\'
+sleep 0.5
+E=$(cap a -e)
+want "after Ctrl-\\ the frame is green" "$(bg 2)" "$E"
+wantnot "...all of it" "$(bg 3)" "$E"
+keys a n
+sleep 1
 
 # A screen full of output from before the session: fsfw never saw it drawn,
 # so it could not put it back, and uses a screen of its own instead.

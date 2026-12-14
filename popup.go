@@ -427,6 +427,12 @@ type popup struct {
 	focus  bool // has the keyboard
 	answer chan string
 
+	// The hint blinks red when something is typed that the question did
+	// not take.
+	red        bool // right now
+	flashing   bool
+	flashUntil time.Time
+
 	mode            int
 	top, left, w, h int // the box, border included, counted from 0
 	inner           int // width the text is wrapped to
@@ -445,9 +451,16 @@ const (
 	popWaiting = " Ctrl-\\ to answer "
 	popReady   = " press a key (Esc: not now) "
 
-	popFrame  = "\x1b[0;30;43m" // black on yellow
-	popText   = "\x1b[0;7m"     // reverse video: follows the terminal's theme
-	popStrong = "\x1b[0;1;7m"
+	popFrame   = "\x1b[0;30;43m"   // black on yellow: waiting for Ctrl-\
+	popFrameOn = "\x1b[0;30;42m"   // black on green: has the keyboard
+	popAlarm   = "\x1b[0;1;37;41m" // white on red
+	popText    = "\x1b[0;7m"       // reverse video: follows the terminal's theme
+	popStrong  = "\x1b[0;1;7m"
+
+	// The red blink: how long each phase lasts, and for how long it goes on
+	// after the last stray key.
+	popFlash    = 150 * time.Millisecond
+	popFlashFor = 1050 * time.Millisecond
 )
 
 // Box-drawing characters: tl, tr, bl, br, horizontal, vertical.
@@ -698,7 +711,14 @@ func (t *termProxy) draw() {
 	if p.mode == popBorrow {
 		b.WriteString("\x1b[0m\x1b[2J")
 	}
-	at := func(i int) { fmt.Fprintf(&b, "\x1b[%d;%dH%s", p.top+i+1, p.left+1, popFrame) }
+	frame, hint := popFrame, popFrame
+	switch {
+	case p.focus:
+		frame, hint = popFrameOn, popFrameOn
+	case p.red:
+		hint = popAlarm
+	}
+	at := func(i int) { fmt.Fprintf(&b, "\x1b[%d;%dH%s", p.top+i+1, p.left+1, frame) }
 
 	label := clipText(popLabel, span-2)
 	at(0)
@@ -709,7 +729,7 @@ func (t *termProxy) draw() {
 			style = popStrong
 		}
 		at(i + 1)
-		b.WriteString(vt + style + " " + padText(l.text, span-2) + " " + popFrame + vt)
+		b.WriteString(vt + style + " " + padText(l.text, span-2) + " " + frame + vt)
 	}
 	status := popWaiting
 	if p.focus {
@@ -718,7 +738,7 @@ func (t *termProxy) draw() {
 	status = clipText(status, span-2)
 	if p.h > 1 {
 		at(p.h - 1)
-		b.WriteString(bl + rule(span-1-textWidth(status)) + status + hz + br)
+		b.WriteString(bl + rule(span-1-textWidth(status)) + hint + status + frame + hz + br)
 	}
 	b.WriteString("\x1b[0m\x1b[?2026l")
 	_, _ = t.out.WriteString(b.String())
@@ -784,7 +804,7 @@ func (t *termProxy) input(data []byte) {
 		return
 	}
 	var fwd []byte
-	had := p.focus
+	had, stray := p.focus, false
 	for len(data) > 0 {
 		if p.focus {
 			var out []byte
@@ -794,6 +814,7 @@ func (t *termProxy) input(data []byte) {
 		}
 		i, j := focusKey(data)
 		if i < 0 {
+			stray = isTyping(data)
 			fwd = append(fwd, data...)
 			break
 		}
@@ -801,11 +822,82 @@ func (t *termProxy) input(data []byte) {
 		data = data[j:]
 		p.focus = true
 	}
-	if p.focus != had && t.pop == p {
-		t.draw()
+	switch {
+	case t.pop != p:
+	case p.focus != had:
+		t.draw() // the frame shows who has the keyboard
+	case stray:
+		t.flash(p)
 	}
 	t.mu.Unlock()
 	t.toCommand(fwd)
+}
+
+// flash makes the "Ctrl-\ to answer" hint blink red for a moment: something
+// was typed, and it went to the command, not to the question. Called with
+// t.mu held.
+func (t *termProxy) flash(p *popup) {
+	p.flashUntil = time.Now().Add(popFlashFor)
+	if !p.flashing {
+		p.flashing = true
+		t.flashStep(p)
+	}
+}
+
+func (t *termProxy) flashStep(p *popup) {
+	if t.pop != p {
+		return
+	}
+	p.red = !p.red
+	if p.focus || time.Now().After(p.flashUntil) {
+		p.red, p.flashing = false, false
+	}
+	t.draw()
+	if p.flashing {
+		time.AfterFunc(popFlash, func() {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			t.flashStep(p)
+		})
+	}
+}
+
+// isTyping reports whether typed bytes hold a key press, as opposed to only
+// what a terminal sends by itself: replies to queries, focus changes, mouse
+// reports.
+func isTyping(data []byte) bool {
+	for i := 0; i < len(data); i++ {
+		if data[i] != 0x1b || i+1 >= len(data) {
+			return true // an ordinary key, or Esc on its own
+		}
+		j := i + 2
+		switch data[i+1] {
+		case '[':
+			for j < len(data) && (data[j] < 0x40 || data[j] > 0x7e) {
+				j++
+			}
+			if j >= len(data) {
+				return false
+			}
+			switch data[j] {
+			case 'R', 'c', 'y', 'n', 't', 'I', 'O', 'm':
+			case 'M':
+				if j == i+2 {
+					j += 3 // old-style mouse report: three more bytes
+				}
+			default:
+				return true // arrows, function keys, keys in the kitty encoding
+			}
+		case ']', 'P', '_', '^': // a reply in string form, up to BEL or ESC \
+			for j < len(data) && data[j] != 0x07 && (data[j] != '\\' || data[j-1] != 0x1b) {
+				j++
+			}
+		default:
+			return true // Alt and a key
+		}
+		i = j
+	}
+	return false
 }
 
 // focusKey finds Ctrl-\ in typed bytes, in any of the ways a terminal may

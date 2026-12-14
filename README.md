@@ -79,7 +79,10 @@ three places to give one:
   The popup never takes the keyboard by itself. Typing keeps going to the
   command until you press **`Ctrl-\`**; then one key answers (with several
   scopes, a digit picks the scope first), `Ctrl-C` means no, and `Esc` hands
-  the keyboard back. `--no-popup` turns the popup off.
+  the keyboard back. The frame shows who has the keyboard: yellow while the
+  popup is waiting, green once it has it. If you type anything else while it
+  is waiting, the `Ctrl-\ to answer` hint blinks red. `--no-popup` turns the
+  popup off.
 - **`fsfw approve`** in any other terminal shows the pending questions of every
   running sandbox, one at a time. Works alongside the popup; first answer wins.
 - **`FSFW_PROMPT_CMD`** — a menu command instead of the popup: it gets the
